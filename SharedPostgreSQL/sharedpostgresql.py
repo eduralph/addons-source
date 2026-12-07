@@ -47,6 +47,16 @@ from shareddbapi import SharedDBAPI
 
 psycopg2.paramstyle = "format"
 
+# How many times a prepared statement runs before it is prepared again, so
+# that its generic plan follows the tables as they grow (see
+# Connection.execute_prepared()).
+REPLAN_INTERVAL = 1000
+
+# Tables, columns and collations this process has seen in a database, as
+# (host, port, dbname, kind, name) tuples. They are never dropped, so each
+# is checked once per process rather than on every open.
+_EXISTING = set()
+
 
 # -------------------------------------------------------------------------
 #
@@ -104,7 +114,9 @@ class SharedPostgreSQL(SharedDBAPI):
         config_mgr.register("tree.uuid", "")
 
         if not os.path.exists(config_file):
-            self._create_settings(config_file, config_mgr, directory, username, password)
+            self._create_settings(
+                config_file, config_mgr, directory, username, password
+            )
 
         config_mgr.load()
 
@@ -169,6 +181,13 @@ class Connection:
         self.__connection = psycopg2.connect(*args, **kwargs)
         self.__connection.autocommit = True
         self.__cursor = self.__connection.cursor()
+        # Prepared statements (see execute_prepared()) get one generic plan
+        # per session instead of a fresh plan for each set of parameters.
+        # Statements sent through execute() aren't prepared, so this
+        # doesn't affect them.
+        self.__cursor.execute("SET plan_cache_mode = force_generic_plan")
+        self.__prepared = {}
+        self.__next_statement = 0
         self.uuid = uuid
         self._treeid = ""
         self.check_collation(glocale)
@@ -234,6 +253,9 @@ class Connection:
         :type locale: A GrampsLocale object.
         """
         collation = locale.get_collation()
+        key = self._existence_key("collation", collation)
+        if key in _EXISTING:
+            return
         # Use pg_collation to check existence rather than IF NOT EXISTS, which
         # requires PostgreSQL 12+.
         self.execute("SELECT 1 FROM pg_collation WHERE collname = %s", [collation])
@@ -242,6 +264,17 @@ class Connection:
                 "CREATE COLLATION \"%s\" (LOCALE = '%s')"
                 % (collation, locale.collation)
             )
+        self._remember_existing(key)
+
+    def _existence_key(self, kind, *name):
+        info = self.__connection.info
+        return (info.host, info.port, info.dbname, kind) + name
+
+    def _remember_existing(self, key):
+        # DDL inside a transaction may still be rolled back
+        status = self.__connection.info.transaction_status
+        if status == psycopg2.extensions.TRANSACTION_STATUS_IDLE:
+            _EXISTING.add(key)
 
     def execute(self, *args, **kwargs):
         sql = _translate_sql(args[0])
@@ -254,6 +287,50 @@ class Connection:
         except:
             self.__cursor.execute("rollback")
             raise
+
+    def execute_prepared(self, query, args):
+        """
+        Execute a statement that looks rows up by treeid plus a per-tree key
+        (handle, gramps_id, ...) as a prepared statement with a generic plan.
+
+        A custom plan uses the statistics for the given treeid. A tree that
+        isn't in them yet -- one being imported, whose rows are still
+        uncommitted -- is estimated to hold about one row, so the planner
+        may pick a (treeid, <other column>) index and filter every row of
+        the tree on each lookup, making an import quadratic in its size. A
+        generic plan can't see the treeid value, so it estimates an average
+        tree and uses the index on the whole key.
+
+        The generic plan is built from the table sizes at the time, so a
+        statement prepared while a table is still empty (an import into a
+        new database) can get a plan that only suits a few rows. Each
+        statement is therefore prepared again every REPLAN_INTERVAL runs,
+        which picks up the current table sizes; the planner reads those
+        from the table itself, so this works before any ANALYZE and sees
+        the import's uncommitted rows. Prepared statements belong to the
+        session, so they survive a rollback.
+
+        :param query: SQLite-flavoured statement with ``?`` placeholders.
+        :type query: str
+        :param args: the statement's parameters.
+        :type args: list
+        """
+        entry = self.__prepared.get(query)
+        if entry is not None and entry[1] >= REPLAN_INTERVAL:
+            del self.__prepared[query]
+            self.execute("DEALLOCATE %s" % entry[0])
+            entry = None
+        if entry is None:
+            name = "gramps_stmt_%d" % self.__next_statement
+            parts = _translate_sql(query).split("%s")
+            sql = parts[0] + "".join(
+                "$%d%s" % (number, part) for number, part in enumerate(parts[1:], 1)
+            )
+            self.execute("PREPARE %s AS %s" % (name, sql))
+            self.__next_statement += 1
+            entry = self.__prepared[query] = [name, 0]
+        entry[1] += 1
+        self.execute("EXECUTE %s (%s)" % (entry[0], ", ".join(["?"] * len(args))), args)
 
     def fetchone(self):
         try:
@@ -274,11 +351,17 @@ class Connection:
         self.__cursor.execute("ROLLBACK;")
 
     def table_exists(self, table):
+        key = self._existence_key("table", table)
+        if key in _EXISTING:
+            return True
         self.__cursor.execute(
             "SELECT COUNT(*) " "FROM information_schema.tables " "WHERE table_name=%s;",
             [table],
         )
-        return self.fetchone()[0] != 0
+        if self.fetchone()[0] == 0:
+            return False
+        self._remember_existing(key)
+        return True
 
     def column_exists(self, table, column):
         """
@@ -290,12 +373,18 @@ class Connection:
         :returns: True if the column exists, False otherwise.
         :rtype: bool
         """
+        key = self._existence_key("column", table, column)
+        if key in _EXISTING:
+            return True
         self.__cursor.execute(
             "SELECT COUNT(*) FROM information_schema.columns "
             "WHERE table_name = %s AND column_name = %s",
             (table, column),
         )
-        return self.fetchone()[0] != 0
+        if self.fetchone()[0] == 0:
+            return False
+        self._remember_existing(key)
+        return True
 
     def drop_column(self, table_name, column_name):
         pass  # we never delete columns on shared databases!

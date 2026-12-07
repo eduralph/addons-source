@@ -93,14 +93,80 @@ _LOG = logging.getLogger(DBLOGNAME)
 SHARED_TABLE_ANALYZE_SCALE_FACTOR = 0
 SHARED_TABLE_ANALYZE_THRESHOLD = 1000
 
+# How many handles _get_raw_data_many() reads with one query.
+RAW_DATA_BATCH_SIZE = 500
+
 
 class SharedDBAPI(DbGeneric):
     """
     Database backends class for DB-API 2.0 databases
     """
 
+    # True while load() runs. Gramps Web opens the tree on every request,
+    # so load() reads all metadata with one query (see _opening_metadata())
+    # and leaves the surname list and gender stats to be read on first
+    # access (see the surname_list and genderStats properties).
+    _opening = False
+    # (metadata column, {setting: stored value}) read during load()
+    _metadata_rows = None
+    _surname_list = None
+    _gender_stats = None
+
     def _initialize(self, directory, username, password):
         raise NotImplementedError
+
+    def load(self, *args, **kwargs):
+        self._opening = True
+        try:
+            return super().load(*args, **kwargs)
+        finally:
+            self._opening = False
+            self._metadata_rows = None
+
+    def _gramps_upgrade(self, *args, **kwargs):
+        # an upgrade reads and writes the tree like any later caller
+        self._opening = False
+        self._metadata_rows = None
+        return super()._gramps_upgrade(*args, **kwargs)
+
+    def _opening_metadata(self, field):
+        """
+        Return {setting: stored value} of the given metadata column for this
+        tree, read once while load() runs.
+        """
+        if self._metadata_rows is None or self._metadata_rows[0] != field:
+            self.dbapi.execute(
+                f"SELECT setting, {field} FROM metadata WHERE treeid = ?",
+                [self.dbapi.treeid],
+            )
+            self._metadata_rows = (field, dict(self.dbapi.fetchall()))
+        return self._metadata_rows[1]
+
+    @property
+    def surname_list(self):
+        """The sorted surnames of this tree, read on first access."""
+        if self._surname_list is None:
+            self._surname_list = self._read_surname_list()
+        return self._surname_list
+
+    @surname_list.setter
+    def surname_list(self, value):
+        # the list load() assigns is read on first access instead
+        self._surname_list = None if self._opening else value
+
+    @property
+    def genderStats(self):
+        """The GenderStats of this tree, read on first access."""
+        if self._gender_stats is None:
+            self._gender_stats = GenderStats(self._read_gender_stats())
+        return self._gender_stats
+
+    @genderStats.setter
+    def genderStats(self, value):
+        # The stats load() assigns are read on first access instead. Gramps
+        # Web may make a read-only open writable afterwards; saving the
+        # stats then reads them first, so the stored ones are kept.
+        self._gender_stats = None if self._opening else value
 
     def use_json_data(self):
         """
@@ -117,6 +183,10 @@ class SharedDBAPI(DbGeneric):
             return True
         # if the column exists and the tree does too, it could be
         # that this specific tree is not converted yet.
+        if self._opening:
+            # load() reads the JSON metadata right after this anyway
+            metadata = self._opening_metadata("json_data")
+            return metadata.get("version") is not None
         return self.dbapi._schema_version_exists()
 
     def upgrade_table_for_json_data(self, table_name):
@@ -326,6 +396,9 @@ class SharedDBAPI(DbGeneric):
         self.dbapi.execute(
             "CREATE INDEX reference_obj_handle " "ON reference(treeid,obj_handle)"
         )
+        self.dbapi.execute(
+            "CREATE INDEX gender_stats_given_name " "ON gender_stats(treeid,given_name)"
+        )
 
         self.dbapi.commit()
 
@@ -457,11 +530,15 @@ class SharedDBAPI(DbGeneric):
         However, it is just used as a value, and not altered, so
         its use here is ok.
         """
-        self.dbapi.execute(
-            f"SELECT {self.serializer.metadata_field} FROM metadata WHERE setting = ? AND treeid = ?",
-            [key, self.dbapi.treeid],
-        )
-        row = self.dbapi.fetchone()
+        if self._opening:
+            metadata = self._opening_metadata(self.serializer.metadata_field)
+            row = (metadata[key],) if key in metadata else None
+        else:
+            self.dbapi.execute(
+                f"SELECT {self.serializer.metadata_field} FROM metadata WHERE setting = ? AND treeid = ?",
+                [key, self.dbapi.treeid],
+            )
+            row = self.dbapi.fetchone()
         if row:
             return self.serializer.metadata_to_object(row[0])
         elif default == "_":
@@ -476,6 +553,7 @@ class SharedDBAPI(DbGeneric):
 
         Note: if use_txn, then begin/commit txn
         """
+        self._metadata_rows = None
         if use_txn:
             self._txn_begin()
         self.dbapi.execute(
@@ -842,7 +920,7 @@ class SharedDBAPI(DbGeneric):
                 f"UPDATE %s SET {self.serializer.data_field} = ? WHERE handle = ? AND treeid = ?"
                 % table
             )
-            self.dbapi.execute(
+            self.dbapi.execute_prepared(
                 sql,
                 [self.serializer.object_to_string(obj), obj.handle, self.dbapi.treeid],
             )
@@ -891,7 +969,7 @@ class SharedDBAPI(DbGeneric):
                 f"UPDATE %s SET {self.serializer.data_field} = ? WHERE handle = ? AND treeid = ?"
                 % table
             )
-            self.dbapi.execute(
+            self.dbapi.execute_prepared(
                 sql, [self.serializer.data_to_string(data), handle, self.dbapi.treeid]
             )
         else:
@@ -909,7 +987,7 @@ class SharedDBAPI(DbGeneric):
 
         # Find existing references
         sql = "SELECT ref_class, ref_handle FROM reference WHERE obj_handle = ? AND treeid = ?"
-        self.dbapi.execute(sql, [obj.handle, self.dbapi.treeid])
+        self.dbapi.execute_prepared(sql, [obj.handle, self.dbapi.treeid])
         existing_references = set(self.dbapi.fetchall())
 
         # Once we have the list of rows that already have a reference
@@ -922,7 +1000,7 @@ class SharedDBAPI(DbGeneric):
         new_references = current_references.difference(existing_references)
 
         # Delete the existing references
-        self.dbapi.execute(
+        self.dbapi.execute_prepared(
             "DELETE FROM reference WHERE obj_handle = ? AND treeid = ?",
             [obj.handle, self.dbapi.treeid],
         )
@@ -972,7 +1050,7 @@ class SharedDBAPI(DbGeneric):
             self._remove_backlinks(obj_class, handle, transaction)
             table = KEY_TO_NAME_MAP[obj_key]
             sql = "DELETE FROM %s WHERE handle = ? AND treeid = ?" % table
-            self.dbapi.execute(sql, [handle, self.dbapi.treeid])
+            self.dbapi.execute_prepared(sql, [handle, self.dbapi.treeid])
             if not transaction.batch:
                 transaction.add(obj_key, TXNDEL, handle, data, None)
 
@@ -981,13 +1059,13 @@ class SharedDBAPI(DbGeneric):
         Removes all references from this object (backlinks).
         """
         # collect backlinks from this object for undo
-        self.dbapi.execute(
+        self.dbapi.execute_prepared(
             "SELECT ref_class, ref_handle FROM reference WHERE obj_handle = ? AND treeid = ?",
             [obj_handle, self.dbapi.treeid],
         )
         rows = self.dbapi.fetchall()
         # Now, delete backlinks from this object:
-        self.dbapi.execute(
+        self.dbapi.execute_prepared(
             "DELETE FROM reference WHERE obj_handle = ? AND treeid = ?;",
             [obj_handle, self.dbapi.treeid],
         )
@@ -1015,7 +1093,7 @@ class SharedDBAPI(DbGeneric):
 
             result_list = list(find_backlink_handles(handle))
         """
-        self.dbapi.execute(
+        self.dbapi.execute_prepared(
             "SELECT obj_class, obj_handle FROM reference WHERE ref_handle = ? AND treeid = ?",
             [handle, self.dbapi.treeid],
         )
@@ -1195,13 +1273,13 @@ class SharedDBAPI(DbGeneric):
     def _has_handle(self, obj_key, handle):
         table = KEY_TO_NAME_MAP[obj_key]
         sql = "SELECT 1 FROM %s WHERE handle = ? AND treeid = ?" % table
-        self.dbapi.execute(sql, [handle, self.dbapi.treeid])
+        self.dbapi.execute_prepared(sql, [handle, self.dbapi.treeid])
         return self.dbapi.fetchone() is not None
 
     def _has_gramps_id(self, obj_key, gramps_id):
         table = KEY_TO_NAME_MAP[obj_key]
         sql = "SELECT 1 FROM %s WHERE gramps_id = ? AND treeid = ?" % table
-        self.dbapi.execute(sql, [gramps_id, self.dbapi.treeid])
+        self.dbapi.execute_prepared(sql, [gramps_id, self.dbapi.treeid])
         return self.dbapi.fetchone() != None
 
     def _get_gramps_ids(self, obj_key):
@@ -1217,10 +1295,31 @@ class SharedDBAPI(DbGeneric):
             f"SELECT {self.serializer.data_field} FROM %s WHERE handle = ? AND treeid = ?"
             % table
         )
-        self.dbapi.execute(sql, [handle, self.dbapi.treeid])
+        self.dbapi.execute_prepared(sql, [handle, self.dbapi.treeid])
         row = self.dbapi.fetchone()
         if row:
             return self.serializer.string_to_data(row[0])
+
+    def _get_raw_data_many(self, obj_key, handles):
+        """
+        Yield (handle, raw data) for the objects of this tree with the given
+        handles, leaving out handles that are not found. Reads up to
+        RAW_DATA_BATCH_SIZE objects per query.
+        """
+        table = KEY_TO_NAME_MAP[obj_key]
+        handles = list(dict.fromkeys(handles))
+        for start in range(0, len(handles), RAW_DATA_BATCH_SIZE):
+            batch = handles[start : start + RAW_DATA_BATCH_SIZE]
+            marks = ", ".join("?" * len(batch))
+            self.dbapi.execute(
+                f"SELECT handle, {self.serializer.data_field} FROM {table} "
+                f"WHERE handle IN ({marks}) AND treeid = ?",
+                [*batch, self.dbapi.treeid],
+            )
+            # all rows are fetched before yielding, so callers may query
+            # the database in between
+            for handle, data in self.dbapi.fetchall():
+                yield handle, self.serializer.string_to_data(data)
 
     def _get_raw_from_id_data(self, obj_key, gramps_id):
         table = KEY_TO_NAME_MAP[obj_key]
@@ -1228,7 +1327,7 @@ class SharedDBAPI(DbGeneric):
             f"SELECT {self.serializer.data_field} FROM %s WHERE gramps_id = ? AND treeid = ?"
             % table
         )
-        self.dbapi.execute(sql, [gramps_id, self.dbapi.treeid])
+        self.dbapi.execute_prepared(sql, [gramps_id, self.dbapi.treeid])
         row = self.dbapi.fetchone()
         if row:
             return self.serializer.string_to_data(row[0])
@@ -1238,6 +1337,12 @@ class SharedDBAPI(DbGeneric):
         Returns a dictionary of
         {given_name: (male_count, female_count, unknown_count)}
         """
+        if self._opening:
+            # what load() reads here is discarded, see genderStats
+            return {}
+        return self._read_gender_stats()
+
+    def _read_gender_stats(self):
         self.dbapi.execute(
             "SELECT given_name, female, male, unknown FROM gender_stats WHERE treeid = ?",
             [self.dbapi.treeid],
@@ -1268,7 +1373,7 @@ class SharedDBAPI(DbGeneric):
         """
         if data is None:
             sql = "DELETE FROM reference WHERE obj_handle = ? AND ref_handle = ? AND treeid = ?"
-            self.dbapi.execute(sql, [handle[0], handle[1], self.dbapi.treeid])
+            self.dbapi.execute_prepared(sql, [handle[0], handle[1], self.dbapi.treeid])
         else:
             sql = (
                 "INSERT INTO reference "
@@ -1285,14 +1390,14 @@ class SharedDBAPI(DbGeneric):
         table = cls.lower()
         if data is None:
             sql = "DELETE FROM %s WHERE handle = ? AND treeid = ?" % table
-            self.dbapi.execute(sql, [handle, self.dbapi.treeid])
+            self.dbapi.execute_prepared(sql, [handle, self.dbapi.treeid])
         else:
             if self._has_handle(obj_key, handle):
                 sql = (
                     f"UPDATE %s SET {self.serializer.data_field} = ? WHERE handle = ? AND treeid = ?"
                     % table
                 )
-                self.dbapi.execute(
+                self.dbapi.execute_prepared(
                     sql,
                     [self.serializer.data_to_string(data), handle, self.dbapi.treeid],
                 )
@@ -1312,6 +1417,12 @@ class SharedDBAPI(DbGeneric):
         """
         Return the list of locale-sorted surnames contained in the database.
         """
+        if self._opening:
+            # what load() reads here is discarded, see surname_list
+            return []
+        return self._read_surname_list()
+
+    def _read_surname_list(self):
         self.dbapi.execute(
             "SELECT DISTINCT surname FROM person WHERE treeid = ? ORDER BY surname",
             [self.dbapi.treeid],
@@ -1412,7 +1523,7 @@ class SharedDBAPI(DbGeneric):
 
         if len(values) > 0:
             table_name = table.lower()
-            self.dbapi.execute(
+            self.dbapi.execute_prepared(
                 "UPDATE %s SET %s where handle = ? AND treeid = ?"
                 % (table_name, ", ".join(sets)),
                 self._sql_cast_list(values) + [obj.handle, self.dbapi.treeid],
